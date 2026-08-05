@@ -58,6 +58,8 @@ class FsdpParameterGroup:
     model_weight: DBuffer
     main_grad: DBuffer | None
     _unsharded_model_weight: DBuffer
+    _preallocated_partial_grad: DBuffer | None
+    _uses_preallocated_unsharded_storage: bool
     _symm_mem_pool: torch.cuda.MemPool | None
 
     def __init__(
@@ -145,6 +147,8 @@ class FsdpParameterGroup:
             )
 
         self.main_grad = None
+        self._preallocated_partial_grad = None
+        self._uses_preallocated_unsharded_storage = False
         if self.requires_grad:
             grad_dtype = mixed_precision_policy.main_grads_dtype or self.dtype
             # Keep main_grad persistent for the initial implementation. For micro-batch
@@ -237,8 +241,9 @@ class FsdpParameterGroup:
 
     def unshard_parameters(self) -> None:
         """Install full parameters for local compute."""
-        with self._symmetric_memory_context():
-            self._unsharded_model_weight.reallocate_storage()
+        if not self._uses_preallocated_unsharded_storage:
+            with self._symmetric_memory_context():
+                self._unsharded_model_weight.reallocate_storage()
         # This buffer backs unsharded Parameters whose views may be saved by autograd.
         # Autograd records a tensor's version counter when saving it for backward, and
         # in-place writes like the out= redistribution below increment that counter even
@@ -273,7 +278,87 @@ class FsdpParameterGroup:
         # That alternative is not much cleaner, and splitting post-forward and
         # post-backward reshard behavior would make the caller code less clean,
         # so keep the shared storage-release path.
-        self._unsharded_model_weight.release_storage()
+        if not self._uses_preallocated_unsharded_storage:
+            self._unsharded_model_weight.release_storage()
+
+    @property
+    def full_buffer_numel(self) -> int:
+        """Return the logical element count of a replicated full buffer."""
+        return self._unsharded_model_weight.local_buffer.numel()
+
+    @property
+    def preallocated_partial_grad(self) -> DBuffer | None:
+        """Return this group's preallocated reduce-scatter input, if enabled."""
+        return self._preallocated_partial_grad
+
+    def bind_preallocated_buffers(
+        self, weight_buffer: torch.Tensor, grad_buffer: torch.Tensor | None
+    ) -> None:
+        """Bind full weight and gradient storage to persistent slot views."""
+        if self._symm_mem_pool is not None:
+            raise ValueError("Preallocated communication slots do not support symmetric memory.")
+        if self._uses_preallocated_unsharded_storage:
+            raise RuntimeError("This FSDP parameter group is already bound to a slot pool.")
+        if weight_buffer.dtype != self.dtype or weight_buffer.numel() != self.full_buffer_numel:
+            raise ValueError("Preallocated weight buffer does not match the parameter group.")
+        if self.requires_grad:
+            if (
+                grad_buffer is None
+                or grad_buffer.dtype != self.dtype
+                or grad_buffer.numel() != self.full_buffer_numel
+            ):
+                raise ValueError("Preallocated gradient buffer does not match the parameter group.")
+        elif grad_buffer is not None:
+            raise ValueError("A frozen parameter group must not receive a gradient buffer.")
+
+        self._unsharded_model_weight.local_buffer = weight_buffer
+        self._uses_preallocated_unsharded_storage = True
+        for index, fsdp_parameter in enumerate(self.fsdp_parameters):
+            fsdp_parameter.unsharded.data = self._unsharded_model_weight.get_local_tensor(index)
+            fsdp_parameter.unsharded.grad = None
+
+        if grad_buffer is not None:
+            self._preallocated_partial_grad = DBuffer.from_local(
+                grad_buffer,
+                mesh=self.mesh,
+                placements=[Partial(dist.ReduceOp.AVG)] * self.mesh.ndim,
+                tensor_shapes=self._unsharded_model_weight.layout.tensor_shapes,
+            )
+
+    def prepare_preallocated_gradients(self) -> None:
+        """Zero and install slot-backed full gradient views before backward compute."""
+        partial_grad = self._preallocated_partial_grad
+        if partial_grad is None:
+            raise RuntimeError("This parameter group has no preallocated gradient buffer.")
+        partial_grad.local_buffer.zero_()
+        for index, fsdp_parameter in enumerate(self.fsdp_parameters):
+            if fsdp_parameter.unsharded.grad is not None:
+                raise RuntimeError(
+                    f"Unexpected existing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
+                )
+            fsdp_parameter.unsharded.grad = partial_grad.get_local_tensor(index)
+
+    def take_preallocated_partial_grad(self) -> DBuffer:
+        """Detach validated slot-backed parameter grads for reduce-scatter."""
+        partial_grad = self._preallocated_partial_grad
+        if partial_grad is None:
+            raise RuntimeError("This parameter group has no preallocated gradient buffer.")
+        for index, fsdp_parameter in enumerate(self.fsdp_parameters):
+            expected_grad = partial_grad.get_local_tensor(index)
+            actual_grad = fsdp_parameter.unsharded.grad
+            if actual_grad is None:
+                raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
+            if (
+                actual_grad.data_ptr() != expected_grad.data_ptr()
+                or actual_grad.shape != expected_grad.shape
+                or actual_grad.stride() != expected_grad.stride()
+            ):
+                raise RuntimeError(
+                    "Autograd replaced an FSDP parameter's preallocated gradient view; "
+                    "the preallocated communication-slot path requires in-place accumulation."
+                )
+            fsdp_parameter.unsharded.grad = None
+        return partial_grad
 
     def allocate_partial_grad_buffer(self, allow_missing_gradients: bool = False) -> DBuffer:
         """Allocate the unreduced reduce-scatter input buffer.

@@ -1105,6 +1105,14 @@ def validate_args(args, defaults={}):
             '--use-megatron-fsdp --megatron-fsdp-version 2'
         )
 
+    if getattr(args, 'megatron_fsdp_v2_use_preallocated_comm_slots', False) and not getattr(
+        args, 'megatron_fsdp_v2_use_unified_comm_schedule', False
+    ):
+        raise ValueError(
+            '--megatron-fsdp-v2-use-preallocated-comm-slots requires '
+            '--megatron-fsdp-v2-use-unified-comm-schedule'
+        )
+
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.
@@ -3033,6 +3041,15 @@ def _add_distributed_args(parser):
             'Use MFSDP v2\'s depth-two, single-stream backward communication schedule. '
             'This orders RS(i) before refill AG(i + 2) and bounds equal-size BF16 '
             'FSDP-unit temporary full buffers to 3B instead of 4B.'
+        ),
+    )
+    group.add_argument(
+        '--megatron-fsdp-v2-use-preallocated-comm-slots',
+        action='store_true',
+        help=(
+            'Preallocate three max-sized full-buffer slots for MFSDP v2 and bind '
+            'scheduled weights and gradient/reduce-scatter inputs to them. Requires '
+            '--megatron-fsdp-v2-use-unified-comm-schedule.'
         ),
     )
     group.add_argument('--no-use-layer-wise-param-layout',

@@ -579,6 +579,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     use_unified_comm_schedule=(
                         ddp_config.megatron_fsdp_v2_use_unified_comm_schedule
                     ),
+                    use_preallocated_comm_slots=(
+                        ddp_config.megatron_fsdp_v2_use_preallocated_comm_slots
+                    ),
                 )
         fully_shard(
             module,
@@ -586,6 +589,9 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             placements=placements,
             mixed_precision_policy=self.mp_policy,
             use_unified_comm_schedule=ddp_config.megatron_fsdp_v2_use_unified_comm_schedule,
+            use_preallocated_comm_slots=(
+                ddp_config.megatron_fsdp_v2_use_preallocated_comm_slots
+            ),
         )
         super().__init__(config=config, module=module)
 

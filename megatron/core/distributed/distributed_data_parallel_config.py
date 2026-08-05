@@ -99,6 +99,11 @@ class DistributedDataParallelConfig:
       units ahead. For equal-size units and equal parameter/gradient dtypes, this
       bounds temporary full-buffer residency to 3B instead of 4B."""
 
+    megatron_fsdp_v2_use_preallocated_comm_slots: bool = False
+    """If true, MFSDP v2 preallocates three max-sized communication slots and
+      binds scheduled full weights and gradient/reduce-scatter inputs to them.
+      Requires megatron_fsdp_v2_use_unified_comm_schedule."""
+
     use_custom_fsdp: bool = False
     """
     NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
@@ -264,6 +269,14 @@ class DistributedDataParallelConfig:
         if self.megatron_fsdp_v2_use_unified_comm_schedule and self.megatron_fsdp_version != 2:
             raise ValueError(
                 "megatron_fsdp_v2_use_unified_comm_schedule requires megatron_fsdp_version=2"
+            )
+        if self.megatron_fsdp_v2_use_preallocated_comm_slots and not (
+            self.megatron_fsdp_version == 2
+            and self.megatron_fsdp_v2_use_unified_comm_schedule
+        ):
+            raise ValueError(
+                "megatron_fsdp_v2_use_preallocated_comm_slots requires "
+                "megatron_fsdp_version=2 and megatron_fsdp_v2_use_unified_comm_schedule=True"
             )
 
         if self.reuse_grad_buf_for_mxfp8_param_ag:

@@ -34,6 +34,7 @@ def fully_shard(
     mixed_precision_policy: MixedPrecisionPolicy | None = None,
     use_symm_mem: bool = False,
     use_unified_comm_schedule: bool = False,
+    use_preallocated_comm_slots: bool = False,
 ) -> None:
     """Apply FSDP to a module in place.
 
@@ -55,9 +56,19 @@ def fully_shard(
             parameter/gradient dtypes, this bounds temporary full-buffer residency
             to 3B instead of the default schedule's 4B. Every ``fully_shard`` call
             in one FSDP subtree must use the same value.
+        use_preallocated_comm_slots: Preallocate three max-sized byte slots and
+            bind each scheduled unit's full weights and gradient/reduce-scatter
+            input to them. Requires ``use_unified_comm_schedule=True`` and must
+            use the same value for every ``fully_shard`` call in one subtree.
     """
     if isinstance(module, FsdpModule):
         raise ValueError("This module is already managed by FSDP.")
+    if use_preallocated_comm_slots and not use_unified_comm_schedule:
+        raise ValueError(
+            "use_preallocated_comm_slots requires use_unified_comm_schedule=True."
+        )
+    if use_preallocated_comm_slots and use_symm_mem:
+        raise ValueError("use_preallocated_comm_slots does not support use_symm_mem=True.")
 
     placements = _normalize_placements(mesh, placements)
     mixed_precision_policy = mixed_precision_policy or MixedPrecisionPolicy()
@@ -72,6 +83,7 @@ def fully_shard(
             mixed_precision_policy=mixed_precision_policy,
             use_symm_mem=use_symm_mem,
             use_unified_comm_schedule=use_unified_comm_schedule,
+            use_preallocated_comm_slots=use_preallocated_comm_slots,
         )
     except Exception:
         module.__class__ = original_cls

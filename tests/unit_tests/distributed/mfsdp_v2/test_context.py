@@ -70,6 +70,21 @@ class NestedSiblingModel(nn.Module):
         return self.right(self.left(x) + self.bias)
 
 
+class MixedDtypeUnit(nn.Module):
+    """Fixed-shape unit with variable payload and two parameter dtype groups."""
+
+    def __init__(self, dim: int, padding_size: int) -> None:
+        super().__init__()
+        self.weight = nn.Parameter(torch.randn(dim, dim, dtype=torch.bfloat16))
+        self.padding = nn.Parameter(torch.zeros(padding_size, dtype=torch.bfloat16))
+        self.scale = nn.Parameter(torch.ones(dim, dtype=torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Use every parameter while preserving the input/output shape."""
+        output = torch.nn.functional.linear(x, self.weight)
+        return output * self.scale.to(output.dtype) + self.padding.sum() * 0
+
+
 def _flat_placements() -> Placements:
     return Placements(dp_axes=[0], parameter=[Flat()], gradient=[Flat()], optimizer=[Flat()])
 
@@ -164,6 +179,7 @@ def test_unified_comm_schedule_shares_stream_and_builds_depth_two_window(distrib
 
     context = model.context
     assert context.allgather_stream is context.reduce_scatter_stream
+    assert context.preallocated_slot_pool is None
     assert list(context.backward_unit_order) == list(reversed(model.layers))
     assert context.retained_backward_units == frozenset((model.layers[3], model.layers[2]))
 
@@ -181,3 +197,92 @@ def test_unified_comm_schedule_must_match_across_subtree(distributed_setup):
 
     with pytest.raises(ValueError, match="Every fully_shard call"):
         model(torch.ones(2, 4, device=device))
+
+
+def test_preallocated_comm_slots_require_unified_schedule(distributed_setup):
+    """The slot pool is meaningful only with the RS-before-AG unified schedule."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Linear(4, 4, bias=False, device=device)
+
+    with pytest.raises(ValueError, match="requires use_unified_comm_schedule=True"):
+        fully_shard(
+            model,
+            mesh=mesh,
+            placements=_flat_placements(),
+            use_preallocated_comm_slots=True,
+        )
+
+
+def test_preallocated_comm_slots_must_match_across_subtree(distributed_setup):
+    """Every unit must agree on whether buffers are bound to the shared slot pool."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=4, num_children=1).to(device)
+    fully_shard(
+        model.layers[0],
+        mesh=mesh,
+        placements=_flat_placements(),
+        use_unified_comm_schedule=True,
+        use_preallocated_comm_slots=True,
+    )
+    fully_shard(
+        model,
+        mesh=mesh,
+        placements=_flat_placements(),
+        use_unified_comm_schedule=True,
+    )
+
+    with pytest.raises(ValueError, match="use_preallocated_comm_slots value"):
+        model(torch.ones(2, 4, device=device))
+
+
+def test_preallocated_comm_slots_use_max_packed_unit_size(distributed_setup):
+    """Three equally sized slots should fit the largest multi-dtype FSDP unit."""
+    device = distributed_setup.device
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = nn.Sequential(
+        *[MixedDtypeUnit(dim=16, padding_size=size) for size in (1, 17, 65, 129)]
+    ).to(device)
+    for layer in model:
+        fully_shard(
+            layer,
+            mesh=mesh,
+            placements=_flat_placements(),
+            use_unified_comm_schedule=True,
+            use_preallocated_comm_slots=True,
+        )
+    fully_shard(
+        model,
+        mesh=mesh,
+        placements=_flat_placements(),
+        use_unified_comm_schedule=True,
+        use_preallocated_comm_slots=True,
+    )
+
+    with torch.no_grad():
+        model(torch.randn(2, 16, dtype=torch.bfloat16, device=device))
+
+    pool = model.context.preallocated_slot_pool
+    assert pool is not None
+    expected_max_nbytes = 0
+    for layer in model:
+        offset = 0
+        for group in layer.parameter_groups:
+            offset = (offset + 255) // 256 * 256
+            offset += group.full_buffer_numel * group.dtype.itemsize
+        expected_max_nbytes = max(expected_max_nbytes, (offset + 255) // 256 * 256)
+    assert pool.slot_nbytes == expected_max_nbytes
+
+    for index, layer in enumerate(reversed(model)):
+        for group in layer.parameter_groups:
+            partial_grad = group.preallocated_partial_grad
+            assert partial_grad is not None
+            assert (
+                group._unsharded_model_weight.local_buffer.untyped_storage().data_ptr()
+                == pool.slots[index % 3].untyped_storage().data_ptr()
+            )
+            assert (
+                partial_grad.local_buffer.untyped_storage().data_ptr()
+                == pool.slots[(index + 2) % 3].untyped_storage().data_ptr()
+            )

@@ -21,6 +21,16 @@ from megatron.core.transformer.transformer_layer import TransformerLayer
 from tests.unit_tests.test_utilities import Utils
 
 
+def test_preallocated_comm_slots_config_requires_unified_schedule():
+    """The public MCore config should reject a slot pool without the 3B schedule."""
+    with pytest.raises(ValueError, match="requires.*use_unified_comm_schedule=True"):
+        DistributedDataParallelConfig(
+            use_megatron_fsdp=True,
+            megatron_fsdp_version=2,
+            megatron_fsdp_v2_use_preallocated_comm_slots=True,
+        )
+
+
 def _build_layer(config: TransformerConfig) -> TransformerLayer:
     return TransformerLayer(
         config=config,
@@ -75,6 +85,7 @@ class TestMcoreAdapter:
                 megatron_fsdp_main_grads_dtype=torch.float32,
                 fsdp_all_gather_in_start_param_sync=False,
                 megatron_fsdp_v2_use_unified_comm_schedule=True,
+                megatron_fsdp_v2_use_preallocated_comm_slots=True,
             ),
             module=model,
             fsdp_unit_modules=[TransformerLayer],
@@ -85,6 +96,8 @@ class TestMcoreAdapter:
         assert isinstance(wrapped.module[0], FsdpModule)
         assert wrapped.module._use_unified_comm_schedule
         assert wrapped.module[0]._use_unified_comm_schedule
+        assert wrapped.module._use_preallocated_comm_slots
+        assert wrapped.module[0]._use_preallocated_comm_slots
 
         # Post-order wrapping gives the selected TransformerLayer its own parameter group;
         # the root FSDP unit should own only the parameters of the remaining Linear module.
@@ -102,6 +115,45 @@ class TestMcoreAdapter:
         }
         assert child_parameter_names
         assert root_parameter_names == {"1.weight", "1.bias"}
+
+    def test_preallocated_slots_run_transformer_backward(self):
+        """The MCore adapter should run a Transformer backward on the shared slots."""
+        config = TransformerConfig(
+            num_layers=2,
+            hidden_size=16,
+            num_attention_heads=4,
+            ffn_hidden_size=32,
+            bf16=True,
+            params_dtype=torch.bfloat16,
+            attention_dropout=0.0,
+            hidden_dropout=0.0,
+        )
+        model = FullyShardedDataParallel(
+            config=config,
+            ddp_config=DistributedDataParallelConfig(
+                use_megatron_fsdp=True,
+                megatron_fsdp_version=2,
+                use_distributed_optimizer=False,
+                data_parallel_sharding_strategy="optim_grads_params",
+                megatron_fsdp_main_params_dtype=torch.bfloat16,
+                megatron_fsdp_main_grads_dtype=torch.bfloat16,
+                fsdp_all_gather_in_start_param_sync=False,
+                megatron_fsdp_v2_use_unified_comm_schedule=True,
+                megatron_fsdp_v2_use_preallocated_comm_slots=True,
+            ),
+            module=_build_block(config),
+            pg_collection=self.pg_collection,
+        )
+
+        hidden_states = torch.randn(
+            8, 2, config.hidden_size, device="cuda", dtype=torch.bfloat16
+        )
+        model(hidden_states=hidden_states, attention_mask=None).float().square().mean().backward()
+        torch.cuda.synchronize()
+
+        pool = model.module.context.preallocated_slot_pool
+        assert pool is not None
+        assert len(pool.slots) == 3
 
     def test_build_train_and_step(self):
         config = TransformerConfig(

@@ -96,6 +96,40 @@ unified schedule trades AG/RS concurrency for the explicit `RS -> AG` ordering
 and same-stream allocator reuse. It currently relies on the same static module
 order assumptions as the default prefetch schedule.
 
+### Optional preallocated three-slot pool
+
+The unified schedule can additionally use persistent physical slots. Enable
+`use_preallocated_comm_slots=True` together with
+`use_unified_comm_schedule=True`, or pass both MCore flags:
+
+```text
+--megatron-fsdp-v2-use-unified-comm-schedule
+--megatron-fsdp-v2-use-preallocated-comm-slots
+```
+
+At lazy initialization, MFSDP traverses the child FSDP units, computes each
+unit's packed full-weight and full-gradient byte requirements (including all
+dtype groups), and allocates three byte-addressable slots at the maximum
+requirement. For unit `u_k` in backward order:
+
+- its full weight is bound to slot `k % 3`;
+- its full gradient and reduce-scatter input are bound to slot `(k + 2) % 3`;
+- `RS(u_k)` and refill `AG(u_{k+2})` therefore use the same physical slot, in
+  that order on the unified stream.
+
+The slot-backed gradient views are installed on the unsharded parameters before
+their backward computation, and reduce-scatter reads those views directly; the
+dynamic packed-gradient allocation and copy are skipped. Root-owned non-unit
+parameters remain outside the pool. Disabling the preallocation flag preserves
+the allocator-managed unified-schedule path.
+
+This pool fixes MFSDP communication-buffer residency at exactly three maximum
+unit slots. It does not by itself fuse a layer's weight-gradient GEMM with
+gradient accumulation: an unfused autograd implementation may still create a
+short-lived compute-side weight-gradient result before adding it to the slot.
+That kernel temporary is separate from the three MFSDP slots and requires a
+fused `main_grad` output path to eliminate.
+
 # Alternatives considered
 
 ## FSDP1

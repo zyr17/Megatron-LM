@@ -639,12 +639,168 @@ def test_backward_full_buffer_peak_matches_schedule(
 
     streams_are_unified = model.context.allgather_stream is model.context.reduce_scatter_stream
     assert streams_are_unified is use_unified_comm_schedule
+    assert model.context.preallocated_slot_pool is None
     assert max(classified_peaks) == expected_peak_buffers * reference_b
     for baseline_layer, fsdp_layer in zip(baseline, model):
         assert isinstance(fsdp_layer.weight.grad, DTensor)
         torch.testing.assert_close(
             fsdp_layer.weight.grad.full_tensor(), baseline_layer.weight.grad, rtol=1e-2, atol=1e-2
         )
+
+
+def test_preallocated_comm_slots_bind_three_buffer_ring_and_preserve_gradients(
+    distributed_setup,
+):
+    """The opt-in path should bind W/G to three slots and bypass dynamic grad packing."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("This test requires at least 2 ranks.")
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    dim = 256
+    dtype = torch.bfloat16
+    torch.manual_seed(1234)
+    baseline = nn.Sequential(
+        *[nn.Linear(dim, dim, bias=False, device=device, dtype=dtype) for _ in range(4)]
+    )
+    model = nn.Sequential(
+        *[nn.Linear(dim, dim, bias=False, device=device, dtype=dtype) for _ in range(4)]
+    )
+    model.load_state_dict(baseline.state_dict())
+    placements = _flat_placements()
+    policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
+    for layer in model:
+        fully_shard(
+            layer,
+            mesh=mesh,
+            placements=placements,
+            mixed_precision_policy=policy,
+            use_unified_comm_schedule=True,
+            use_preallocated_comm_slots=True,
+        )
+    fully_shard(
+        model,
+        mesh=mesh,
+        placements=placements,
+        mixed_precision_policy=policy,
+        use_unified_comm_schedule=True,
+        use_preallocated_comm_slots=True,
+    )
+
+    groups = [group for layer in model for group in layer.parameter_groups]
+    for group in groups:
+
+        def unexpected_weight_reallocation(self):
+            raise AssertionError("preallocated path reallocated a full-weight buffer")
+
+        def unexpected_weight_release(self):
+            raise AssertionError("preallocated path resized a slot-backed weight buffer")
+
+        def unexpected_dynamic_buffer(self):
+            raise AssertionError("preallocated path allocated a dynamic partial-grad buffer")
+
+        def unexpected_grad_copy(self, partial_grad):
+            raise AssertionError("preallocated path copied gradients into the RS input")
+
+        weight_buffer = group._unsharded_model_weight
+        weight_buffer.reallocate_storage = types.MethodType(
+            unexpected_weight_reallocation, weight_buffer
+        )
+        weight_buffer.release_storage = types.MethodType(unexpected_weight_release, weight_buffer)
+        group.allocate_partial_grad_buffer = types.MethodType(unexpected_dynamic_buffer, group)
+        group.copy_gradients_to_partial_buffer = types.MethodType(unexpected_grad_copy, group)
+
+    x = torch.randn(2, dim, device=device, dtype=dtype)
+    baseline(x).float().square().mean().backward()
+    model(x).float().square().mean().backward()
+    torch.cuda.synchronize(device)
+
+    pool = model.context.preallocated_slot_pool
+    assert pool is not None
+    assert len(pool.slots) == 3
+    assert len({slot.untyped_storage().data_ptr() for slot in pool.slots}) == 3
+    assert pool.slot_nbytes == max(
+        pool.unit_nbytes(layer, kind)
+        for layer in reversed(model)
+        for kind in ("weight", "grad")
+    )
+
+    for index, layer in enumerate(reversed(model)):
+        group = layer.parameter_groups[0]
+        partial_grad = group.preallocated_partial_grad
+        assert partial_grad is not None
+        assert group._unsharded_model_weight.local_buffer.data_ptr() == pool.slots[
+            index % 3
+        ].data_ptr()
+        assert partial_grad.local_buffer.data_ptr() == pool.slots[(index + 2) % 3].data_ptr()
+        assert all(parameter.unsharded.grad is None for parameter in group.fsdp_parameters)
+
+    for baseline_layer, fsdp_layer in zip(baseline, model):
+        assert isinstance(fsdp_layer.weight.grad, DTensor)
+        torch.testing.assert_close(
+            fsdp_layer.weight.grad.full_tensor(), baseline_layer.weight.grad, rtol=1e-2, atol=1e-2
+        )
+
+
+def test_preallocated_comm_slots_survive_optimizer_steps(distributed_setup):
+    """Persistent slot aliases should remain valid across weight refreshes and iterations."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("This test requires at least 2 ranks.")
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    dtype = torch.bfloat16
+    torch.manual_seed(5678)
+    baseline = nn.Sequential(
+        *[nn.Linear(16, 16, bias=False, device=device, dtype=dtype) for _ in range(4)]
+    )
+    model = nn.Sequential(
+        *[nn.Linear(16, 16, bias=False, device=device, dtype=dtype) for _ in range(4)]
+    )
+    model.load_state_dict(baseline.state_dict())
+    policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
+    for layer in model:
+        fully_shard(
+            layer,
+            mesh=mesh,
+            placements=_flat_placements(),
+            mixed_precision_policy=policy,
+            use_unified_comm_schedule=True,
+            use_preallocated_comm_slots=True,
+        )
+    fully_shard(
+        model,
+        mesh=mesh,
+        placements=_flat_placements(),
+        mixed_precision_policy=policy,
+        use_unified_comm_schedule=True,
+        use_preallocated_comm_slots=True,
+    )
+
+    baseline_optimizer = torch.optim.SGD(baseline.parameters(), lr=1e-2)
+    optimizer = torch.optim.SGD(model.parameters(), lr=1e-2)
+    fully_shard_optimizer(optimizer)
+    steps = [
+        [torch.randn(2, 16, device=device, dtype=dtype) for _ in range(2)] for _ in range(3)
+    ]
+
+    for step, microbatches in enumerate(steps):
+        set_to_none = step % 2 == 0
+        baseline_optimizer.zero_grad(set_to_none=set_to_none)
+        optimizer.zero_grad(set_to_none=set_to_none)
+        for x in microbatches:
+            baseline_loss = baseline(x).float().square().mean()
+            loss = model(x).float().square().mean()
+            torch.testing.assert_close(loss, baseline_loss, rtol=1e-2, atol=1e-3)
+            (baseline_loss / len(microbatches)).backward()
+            (loss / len(microbatches)).backward()
+        baseline_optimizer.step()
+        optimizer.step()
+
+    torch.cuda.synchronize(device)
+    assert model.context.preallocated_slot_pool is not None
 
 
 @pytest.mark.parametrize("use_symm_mem", [False, True], ids=["default", "symmetric_memory"])
