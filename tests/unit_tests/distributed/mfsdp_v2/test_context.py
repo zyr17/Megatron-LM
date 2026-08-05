@@ -2,6 +2,7 @@
 
 """Unit tests for experimental Megatron-FSDP runtime contexts."""
 
+import pytest
 import torch
 from torch import nn
 from torch.distributed.device_mesh import init_device_mesh
@@ -145,3 +146,38 @@ def test_nested_prefetch_orders_use_dfs(distributed_setup):
     context = model.context
     assert list(context.forward_order) == [model.left, model.left.inner, model.right]
     assert list(context.backward_order) == [model.right, model.left, model.left.inner]
+
+
+def test_unified_comm_schedule_shares_stream_and_builds_depth_two_window(distributed_setup):
+    """The unified schedule should use one stream and retain two backward units."""
+    device = distributed_setup.device
+
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=4, num_children=4).to(device)
+
+    for layer in model.layers:
+        fully_shard(layer, mesh=mesh, placements=_flat_placements(), use_unified_comm_schedule=True)
+    fully_shard(model, mesh=mesh, placements=_flat_placements(), use_unified_comm_schedule=True)
+
+    with torch.no_grad():
+        model(torch.ones(2, 4, device=device))
+
+    context = model.context
+    assert context.allgather_stream is context.reduce_scatter_stream
+    assert list(context.backward_unit_order) == list(reversed(model.layers))
+    assert context.retained_backward_units == frozenset((model.layers[3], model.layers[2]))
+
+
+def test_unified_comm_schedule_must_match_across_subtree(distributed_setup):
+    """Mixed schedule settings in one FSDP subtree should fail during lazy init."""
+    device = distributed_setup.device
+
+    mesh = init_device_mesh(device.type, (distributed_setup.world_size,))
+    model = MultiChildModel(dim=4, num_children=1).to(device)
+    fully_shard(
+        model.layers[0], mesh=mesh, placements=_flat_placements(), use_unified_comm_schedule=True
+    )
+    fully_shard(model, mesh=mesh, placements=_flat_placements())
+
+    with pytest.raises(ValueError, match="Every fully_shard call"):
+        model(torch.ones(2, 4, device=device))

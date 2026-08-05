@@ -33,6 +33,7 @@ def fully_shard(
     placements: Placements,
     mixed_precision_policy: MixedPrecisionPolicy | None = None,
     use_symm_mem: bool = False,
+    use_unified_comm_schedule: bool = False,
 ) -> None:
     """Apply FSDP to a module in place.
 
@@ -47,6 +48,13 @@ def fully_shard(
             and parameter-dtype main gradients.
         use_symm_mem: Allocate all-gather and reduce-scatter staging buffers from
             PyTorch's NCCL symmetric-memory pool.
+        use_unified_comm_schedule: Use the depth-two, single-stream backward
+            communication schedule. The first two units in static backward order
+            stay materialized after forward, and each unit schedules ``RS(i)``
+            before the refill ``AG(i + 2)``. For equal-size units and equal
+            parameter/gradient dtypes, this bounds temporary full-buffer residency
+            to 3B instead of the default schedule's 4B. Every ``fully_shard`` call
+            in one FSDP subtree must use the same value.
     """
     if isinstance(module, FsdpModule):
         raise ValueError("This module is already managed by FSDP.")
@@ -63,6 +71,7 @@ def fully_shard(
             placements=placements,
             mixed_precision_policy=mixed_precision_policy,
             use_symm_mem=use_symm_mem,
+            use_unified_comm_schedule=use_unified_comm_schedule,
         )
     except Exception:
         module.__class__ = original_cls

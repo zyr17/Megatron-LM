@@ -74,6 +74,7 @@ class TestMcoreAdapter:
                 megatron_fsdp_main_params_dtype=torch.float32,
                 megatron_fsdp_main_grads_dtype=torch.float32,
                 fsdp_all_gather_in_start_param_sync=False,
+                megatron_fsdp_v2_use_unified_comm_schedule=True,
             ),
             module=model,
             fsdp_unit_modules=[TransformerLayer],
@@ -82,6 +83,8 @@ class TestMcoreAdapter:
 
         assert isinstance(wrapped.module, FsdpModule)
         assert isinstance(wrapped.module[0], FsdpModule)
+        assert wrapped.module._use_unified_comm_schedule
+        assert wrapped.module[0]._use_unified_comm_schedule
 
         # Post-order wrapping gives the selected TransformerLayer its own parameter group;
         # the root FSDP unit should own only the parameters of the remaining Linear module.

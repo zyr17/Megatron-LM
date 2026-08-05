@@ -52,6 +52,13 @@ class IndexedOrder(Generic[T]):
 
     def next_item(self, item: T) -> T | None:
         """Return the item that follows ``item``, if any."""
-        index = self._index_by_item[item]
-        next_index = index + 1
-        return self._items[next_index] if next_index < len(self._items) else None
+        return self.item_at_offset(item, 1)
+
+    def item_at_offset(self, item: T, offset: int) -> T | None:
+        """Return the item ``offset`` positions after ``item``, if any."""
+        index = self._index_by_item[item] + offset
+        return self._items[index] if 0 <= index < len(self._items) else None
+
+    def __contains__(self, item: object) -> bool:
+        """Return whether ``item`` is present in this order."""
+        return item in self._index_by_item

@@ -44,21 +44,36 @@ class FsdpContext:
     # materialized state via ``FsdpModule._unshard_event``.
     forward_order: IndexedOrder["FsdpModule"]
     backward_order: IndexedOrder["FsdpModule"]
+    # FSDP units participating in the depth-two unified backward schedule. The
+    # root is intentionally excluded: it may own non-unit parameters whose
+    # execution order cannot be inferred from module registration order.
+    backward_unit_order: IndexedOrder["FsdpModule"]
+    retained_backward_units: frozenset["FsdpModule"]
+    use_unified_comm_schedule: bool
 
-    def __init__(self, device: torch.device, root_module: "FsdpModule") -> None:
+    def __init__(
+        self, device: torch.device, root_module: "FsdpModule", use_unified_comm_schedule: bool
+    ) -> None:
         """Create rank-local runtime state for a root FSDP subtree.
 
         Args:
             device: Device on which this context schedules communication.
             root_module: Outermost module that owns this context.
+            use_unified_comm_schedule: Whether all-gather and reduce-scatter
+                share the depth-two 3B schedule.
         """
         self.root_module = root_module
         self.is_last_microbatch = True
         self.forward_order = IndexedOrder()
         self.backward_order = IndexedOrder()
+        self.backward_unit_order = IndexedOrder()
+        self.retained_backward_units = frozenset()
+        self.use_unified_comm_schedule = use_unified_comm_schedule
         with torch.cuda.device(device):
             self.allgather_stream = torch.cuda.Stream()
-            self.reduce_scatter_stream = torch.cuda.Stream()
+            self.reduce_scatter_stream = (
+                self.allgather_stream if use_unified_comm_schedule else torch.cuda.Stream()
+            )
 
     def current_stream(self) -> torch.cuda.Stream:
         """Current stream on this context's device."""
@@ -94,6 +109,7 @@ class FsdpModule:
     # ``None`` lets pre_forward enqueue an all-gather unless an earlier FsdpModule
     # already prefetched this module.
     _unshard_event: torch.cuda.Event | None
+    _use_unified_comm_schedule: bool
 
     def __init__(
         self,
@@ -101,11 +117,13 @@ class FsdpModule:
         placements: Placements,
         mixed_precision_policy: MixedPrecisionPolicy,
         use_symm_mem: bool = False,
+        use_unified_comm_schedule: bool = False,
     ) -> None:
         """Initialize FSDP runtime state on an already-constructed module."""
         self._context = None
         self._name = None
         self._unshard_event = None
+        self._use_unified_comm_schedule = use_unified_comm_schedule
         owned_parameters = _collect_owned_parameters(self)
         assert tuple(placements.dp_axes) == tuple(
             range(mesh.ndim)
@@ -158,7 +176,11 @@ class FsdpModule:
         if first_parameter is None:
             raise RuntimeError("FSDP root module requires at least one parameter in its subtree.")
 
-        context = FsdpContext(device=first_parameter.device, root_module=self)
+        context = FsdpContext(
+            device=first_parameter.device,
+            root_module=self,
+            use_unified_comm_schedule=self._use_unified_comm_schedule,
+        )
         # named_modules() yields FsdpModules in registration order, which is the static
         # forward execution order used to prefetch the next child FsdpModule's all-gather.
         # The root has its own iteration-scoped ZeRO-1 lifecycle, so it only shares the
@@ -171,6 +193,11 @@ class FsdpModule:
                     "FSDP context is already initialized for a descendant module. "
                     "Run forward through the root FSDP module first."
                 )
+            if submodule._use_unified_comm_schedule != self._use_unified_comm_schedule:
+                raise ValueError(
+                    "Every fully_shard call in an FSDP subtree must use the same "
+                    "use_unified_comm_schedule value."
+                )
             submodule._context = context
             submodule._name = submodule_name
             if submodule is not self:
@@ -180,6 +207,11 @@ class FsdpModule:
         # run in reverse module order.
         for child in reversed(list(root_module.children())):
             _collect_backward_order(child, context.backward_order)
+        for submodule in context.backward_order:
+            if not submodule._parameter_groups:
+                continue
+            context.backward_unit_order.append(submodule)
+        context.retained_backward_units = frozenset(list(context.backward_unit_order)[:2])
 
     @property
     def context(self) -> FsdpContext:
@@ -285,8 +317,13 @@ class FsdpModule:
             self._unshard_event = allgather_stream.record_event()
 
     def post_forward(self) -> None:
-        """Release child parameters while retaining root-owned parameters."""
-        if not self.uses_root_owned_zero1():
+        """Release parameters unless retained by the root or depth-two schedule."""
+        retain_for_backward = (
+            torch.is_grad_enabled()
+            and self.context.use_unified_comm_schedule
+            and self in self.context.retained_backward_units
+        )
+        if not self.uses_root_owned_zero1() and not retain_for_backward:
             self._reshard_parameter_groups()
         torch.cuda.nvtx.range_pop()
 
@@ -332,13 +369,14 @@ class FsdpModule:
         assert self._unshard_event is not None
         current_stream.wait_event(self._unshard_event)
 
-        next_module = (
-            context.backward_order.first_item()
-            if self.is_root()
-            else context.backward_order.next_item(self)
-        )
-        if next_module is not None:
-            next_module._unshard_parameter_groups()
+        if not context.use_unified_comm_schedule:
+            next_module = (
+                context.backward_order.first_item()
+                if self.is_root()
+                else context.backward_order.next_item(self)
+            )
+            if next_module is not None:
+                next_module._unshard_parameter_groups()
 
     def post_backward(self) -> None:
         """Reduce gradients and return parameters to their sharded resting state."""
@@ -346,8 +384,24 @@ class FsdpModule:
             # Root-owned full gradients are reduced in one deterministic group at
             # the optimizer boundary, independently of autograd hook order.
             return
-        self._reduce_gradient_groups()
-        self._reshard_parameter_groups()
+
+        context = self.context
+        if context.use_unified_comm_schedule and self in context.backward_unit_order:
+            # The current full weight must leave its allocation before the packed
+            # gradient is allocated. Both operations happen on the unified stream,
+            # so the allocator can safely recycle that block after compute.
+            self._reshard_parameter_groups()
+            self._reduce_gradient_groups()
+
+            # The packed RS input goes out of Python scope before this allocation.
+            # Same-stream order then establishes RS(i) -> AG(i + 2), matching the
+            # released-weight/gradient/refill slot transition of the 3B schedule.
+            refill_module = context.backward_unit_order.item_at_offset(self, 2)
+            if refill_module is not None:
+                refill_module._unshard_parameter_groups()
+        else:
+            self._reduce_gradient_groups()
+            self._reshard_parameter_groups()
         torch.cuda.nvtx.range_pop()
 
     def _reduce_gradient_groups(
@@ -373,6 +427,7 @@ class FsdpModule:
             reduce_scatter_stream.wait_stream(current_stream)
             with torch.cuda.stream(reduce_scatter_stream):
                 group.reduce_partial_gradients(partial_grad, is_last_microbatch)
+            del partial_grad
 
     @torch.no_grad()
     def finalize_root_owned_gradients(self) -> None:

@@ -1097,6 +1097,14 @@ def validate_args(args, defaults={}):
         )
         args.stream_ckpt_dequant = False
 
+    if getattr(args, 'megatron_fsdp_v2_use_unified_comm_schedule', False) and (
+        not args.use_megatron_fsdp or args.megatron_fsdp_version != 2
+    ):
+        raise ValueError(
+            '--megatron-fsdp-v2-use-unified-comm-schedule requires '
+            '--use-megatron-fsdp --megatron-fsdp-version 2'
+        )
+
     if args.use_megatron_fsdp:
         # NOTE: The flag `use_custom_fsdp` is deprecated and will be removed in future versions.
         #       Please use `use_megatron_fsdp` instead, as all functionality will be migrated there.
@@ -3018,6 +3026,15 @@ def _add_distributed_args(parser):
                        help='Use distributed optimizer.')
     group.add_argument('--megatron-fsdp-version', type=int, default=1, choices=[1, 2],
                        help='Megatron-FSDP implementation version. Defaults to 1.')
+    group.add_argument(
+        '--megatron-fsdp-v2-use-unified-comm-schedule',
+        action='store_true',
+        help=(
+            'Use MFSDP v2\'s depth-two, single-stream backward communication schedule. '
+            'This orders RS(i) before refill AG(i + 2) and bounds equal-size BF16 '
+            'FSDP-unit temporary full buffers to 3B instead of 4B.'
+        ),
+    )
     group.add_argument('--no-use-layer-wise-param-layout',
                        action='store_false',
                        dest='use_layer_wise_param_layout',

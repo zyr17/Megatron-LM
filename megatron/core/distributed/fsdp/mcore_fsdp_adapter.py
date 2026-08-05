@@ -576,8 +576,17 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
                     mesh=mesh,
                     placements=placements,
                     mixed_precision_policy=self.mp_policy,
+                    use_unified_comm_schedule=(
+                        ddp_config.megatron_fsdp_v2_use_unified_comm_schedule
+                    ),
                 )
-        fully_shard(module, mesh=mesh, placements=placements, mixed_precision_policy=self.mp_policy)
+        fully_shard(
+            module,
+            mesh=mesh,
+            placements=placements,
+            mixed_precision_policy=self.mp_policy,
+            use_unified_comm_schedule=ddp_config.megatron_fsdp_v2_use_unified_comm_schedule,
+        )
         super().__init__(config=config, module=module)
 
     @staticmethod

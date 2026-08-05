@@ -3,6 +3,7 @@
 """Unit tests for the minimal Megatron-FSDP path."""
 
 import logging
+import types
 
 import pytest
 import torch
@@ -551,6 +552,99 @@ def test_root_backward_returns_to_resting_memory(distributed_setup):
         f"rank={rank}, extra_allocated={_mb(extra_allocated)}, "
         f"one_child_weight={_mb(child_weight_nbytes)}"
     )
+
+
+@pytest.mark.parametrize(
+    ("use_unified_comm_schedule", "expected_peak_buffers"),
+    [(False, 4), (True, 3)],
+    ids=["default_4b", "unified_3b"],
+)
+def test_backward_full_buffer_peak_matches_schedule(
+    distributed_setup, use_unified_comm_schedule, expected_peak_buffers
+):
+    """Equal-size units should expose the default 4B or unified-schedule 3B peak."""
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("This test requires at least 2 ranks.")
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    dim = 512
+    dtype = torch.bfloat16
+    torch.manual_seed(1234)
+    baseline = nn.Sequential(
+        *[nn.Linear(dim, dim, bias=False, device=device, dtype=dtype) for _ in range(4)]
+    )
+    model = nn.Sequential(
+        *[nn.Linear(dim, dim, bias=False, device=device, dtype=dtype) for _ in range(4)]
+    )
+    model.load_state_dict(baseline.state_dict())
+    placements = _flat_placements()
+    policy = MixedPrecisionPolicy(main_params_dtype=dtype, main_grads_dtype=dtype)
+    for layer in model:
+        fully_shard(
+            layer,
+            mesh=mesh,
+            placements=placements,
+            mixed_precision_policy=policy,
+            use_unified_comm_schedule=use_unified_comm_schedule,
+        )
+    fully_shard(
+        model,
+        mesh=mesh,
+        placements=placements,
+        mixed_precision_policy=policy,
+        use_unified_comm_schedule=use_unified_comm_schedule,
+    )
+
+    groups = [group for layer in model for group in layer.parameter_groups]
+    reference_b = (
+        groups[0]._unsharded_model_weight.local_buffer.numel()
+        * torch.empty((), dtype=dtype).element_size()
+    )
+    classified_peaks = []
+
+    def active_weight_bytes() -> int:
+        return sum(
+            group._unsharded_model_weight.local_buffer.untyped_storage().nbytes()
+            for group in groups
+        )
+
+    def original_grad_bytes() -> int:
+        return sum(
+            fsdp_parameter.unsharded.grad.numel() * fsdp_parameter.unsharded.grad.element_size()
+            for group in groups
+            for fsdp_parameter in group.fsdp_parameters
+            if fsdp_parameter.unsharded.grad is not None
+        )
+
+    for group in groups:
+        original_allocate = group.allocate_partial_grad_buffer
+
+        def allocate_and_sample(self, allow_missing_gradients=False, _original=original_allocate):
+            partial_grad = _original(allow_missing_gradients)
+            classified_peaks.append(
+                active_weight_bytes()
+                + original_grad_bytes()
+                + partial_grad.local_buffer.untyped_storage().nbytes()
+            )
+            return partial_grad
+
+        group.allocate_partial_grad_buffer = types.MethodType(allocate_and_sample, group)
+
+    x = torch.randn(2, dim, device=device, dtype=dtype)
+    baseline(x).float().square().mean().backward()
+    model(x).float().square().mean().backward()
+    torch.cuda.synchronize(device)
+
+    streams_are_unified = model.context.allgather_stream is model.context.reduce_scatter_stream
+    assert streams_are_unified is use_unified_comm_schedule
+    assert max(classified_peaks) == expected_peak_buffers * reference_b
+    for baseline_layer, fsdp_layer in zip(baseline, model):
+        assert isinstance(fsdp_layer.weight.grad, DTensor)
+        torch.testing.assert_close(
+            fsdp_layer.weight.grad.full_tensor(), baseline_layer.weight.grad, rtol=1e-2, atol=1e-2
+        )
 
 
 @pytest.mark.parametrize("use_symm_mem", [False, True], ids=["default", "symmetric_memory"])

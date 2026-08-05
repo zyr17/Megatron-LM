@@ -60,6 +60,42 @@ with a record-and-replay mechanism.
 3. Different input sizes may require different runtime orders for efficiency. We could
    capture or compute multiple orders for the runtime to choose from.
 
+## Optional unified 3B schedule
+
+MFSDP v2 also provides an opt-in depth-two backward schedule. Enable it through
+`fully_shard(..., use_unified_comm_schedule=True)` or, from MCore training,
+`--megatron-fsdp-v2-use-unified-comm-schedule`. Every `fully_shard` call in one
+FSDP subtree must use the same value.
+
+Let `u_k` denote the k-th child FSDP unit in backward execution order. The
+schedule makes the following lifecycle changes:
+
+1. Forward retains the full weights for `u_0` and `u_1`, which form the initial
+   backward window.
+2. After `Bwd(u_k)`, the full weight for `u_k` is released before allocating
+   its packed reduce-scatter input.
+3. All-gather and reduce-scatter use one CUDA stream. On that stream, the
+   scheduler enqueues `RS(u_k)` followed by the refill `AG(u_{k+2})`.
+4. Backward pre-hooks do not independently prefetch the next unit, so they
+   cannot enqueue a refill all-gather ahead of the reduce-scatter that frees its
+   logical slot.
+
+For equal-size units with equal parameter and gradient dtypes, and excluding
+root-owned non-unit parameters, persistent sharded state, activations, and
+kernel workspaces, temporary full-buffer residency is bounded by 3B:
+
+- during backward compute: two full weights plus the current original gradient;
+- during gradient packing: one full weight, the current original gradient, and
+  one packed reduce-scatter input;
+- during communication overlap: one compute weight, one compute gradient, and
+  one same-stream buffer transitioning from reduce-scatter input to refill
+  all-gather output.
+
+The default schedule remains unchanged and can reach 4B (`2W + 2G`). The
+unified schedule trades AG/RS concurrency for the explicit `RS -> AG` ordering
+and same-stream allocator reuse. It currently relies on the same static module
+order assumptions as the default prefetch schedule.
+
 # Alternatives considered
 
 ## FSDP1
