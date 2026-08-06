@@ -46,6 +46,10 @@ class IndexedOrder(Generic[T]):
         """Iterate over items in order."""
         return iter(self._items)
 
+    def first_item(self) -> T | None:
+        """Return the first item, if any."""
+        return self._items[0] if self._items else None
+
     def next_item(self, item: T) -> T | None:
         """Return the item that follows ``item``, if any."""
         index = self._index_by_item[item]

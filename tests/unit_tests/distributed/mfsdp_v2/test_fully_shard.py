@@ -17,6 +17,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     Partial,
     Placements,
     Replicate,
+    finalize_root_owned_gradients,
     fully_shard,
     fully_shard_optimizer,
     microbatch,
@@ -71,6 +72,22 @@ class MultiChildModel(nn.Module):
         for layer in self.layers:
             x = torch.relu(layer(x))
         return x
+
+
+class ConditionalRootModel(nn.Module):
+    """Root-owned conditional branches followed by one child FSDP unit."""
+
+    def __init__(self, dim: int, num_branches: int) -> None:
+        super().__init__()
+        self.branches = nn.ModuleList(
+            [nn.Linear(dim, dim, bias=False) for _ in range(num_branches)]
+        )
+        self.child = nn.Linear(dim, dim, bias=False)
+
+    def forward(self, x: torch.Tensor, active_branches: tuple[int, ...]) -> torch.Tensor:
+        """Run only the root-owned branches selected by this rank's sample."""
+        root_output = sum((self.branches[index](x) for index in active_branches))
+        return self.child(root_output)
 
 
 class TiedLM(nn.Module):
@@ -165,6 +182,7 @@ def test_fully_shard_sgd_losses_match_baseline(distributed_setup, num_microbatch
     fully_shard(model.fc2, mesh=mesh, placements=_flat_placements())
     baseline_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.05)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    fully_shard_optimizer(optimizer)
 
     micro_batch_size = 2
     x = torch.randn(num_microbatches, micro_batch_size, 8, device=device)
@@ -239,6 +257,7 @@ def test_hsdp_losses_match_baseline(distributed_setup, num_microbatches, set_to_
     fully_shard(model, mesh=mesh, placements=_hsdp_placements())
     baseline_optimizer = torch.optim.SGD(baseline.parameters(), lr=0.05)
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    fully_shard_optimizer(optimizer)
 
     micro_batch_size = 2
     x = torch.randn(num_microbatches, micro_batch_size, dim, device=device)
@@ -307,6 +326,7 @@ def test_hsdp_defers_dp_outer_allreduce_to_last_microbatch(distributed_setup):
         fully_shard(layer, mesh=mesh, placements=_hsdp_placements())
     fully_shard(model, mesh=mesh, placements=_hsdp_placements())
     optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    fully_shard_optimizer(optimizer)
 
     num_microbatches = 3
     micro_batch_size = 2
@@ -335,11 +355,13 @@ def test_hsdp_defers_dp_outer_allreduce_to_last_microbatch(distributed_setup):
     # One DP-outer all-reduce per parameter group -- each child layer plus the
     # root unit's bias -- fired only on the last microbatch. Plain DP fires none.
     assert len(allreduce_kernels) == num_children + 1, [event.name for event in prof.events()]
-    # DP-inner reduce-scatter runs every microbatch; the DP-outer all-reduce runs
-    # only on the last, so the counts differ by exactly the microbatch factor.
-    assert len(reduce_scatter_kernels) == len(allreduce_kernels) * num_microbatches, (
-        f"Expected reduce-scatter ({len(reduce_scatter_kernels)}) to be {num_microbatches}x "
-        f"the DP-outer all-reduce count ({len(allreduce_kernels)})."
+    # Child DP-inner reduce-scatter runs every microbatch. The root-owned group
+    # accumulates full grads locally and reduces only once at the step boundary.
+    expected_reduce_scatters = num_children * num_microbatches + 1
+    assert len(reduce_scatter_kernels) == expected_reduce_scatters, (
+        f"Expected {expected_reduce_scatters} reduce-scatters: {num_children} child units "
+        f"for each of {num_microbatches} microbatches, plus one root-owned reduction; "
+        f"got {len(reduce_scatter_kernels)}."
     )
 
 
@@ -361,6 +383,37 @@ def test_nested_fully_shard_excludes_child_owned_parameters(distributed_setup):
 
     assert [parameter.fqns for parameter in inner_group.fsdp_parameters] == [("weight",)]
     assert [parameter.fqns for parameter in outer_group.fsdp_parameters] == [("bias",)]
+
+
+def test_root_owned_zero1_handles_rank_local_active_sets(distributed_setup):
+    """Root-owned RS should run at step time with zeros for locally unused branches."""
+    rank = distributed_setup.rank
+    world_size = distributed_setup.world_size
+    device = distributed_setup.device
+    if world_size < 2:
+        pytest.skip("This test requires at least 2 ranks.")
+
+    mesh = init_device_mesh(device.type, (world_size,))
+    model = ConditionalRootModel(dim=8, num_branches=2).to(device)
+    fully_shard(model.child, mesh=mesh, placements=_flat_placements())
+    fully_shard(model, mesh=mesh, placements=_flat_placements())
+    optimizer = torch.optim.SGD(model.parameters(), lr=0.05)
+    fully_shard_optimizer(optimizer)
+
+    (root_group,) = model.parameter_groups
+    optimizer.zero_grad(set_to_none=True)
+    active_branches = (rank % 2,)
+    model(torch.randn(2, 8, device=device), active_branches).sum().backward()
+    torch.cuda.synchronize(device)
+
+    assert root_group._unsharded_model_weight.local_buffer.untyped_storage().nbytes() > 0
+    assert all(parameter.sharded.grad is None for parameter in root_group.fsdp_parameters)
+
+    optimizer.step()
+    torch.cuda.synchronize(device)
+
+    assert root_group._unsharded_model_weight.local_buffer.untyped_storage().nbytes() == 0
+    assert all(parameter.sharded.grad is not None for parameter in root_group.fsdp_parameters)
 
 
 def test_tied_child_parameters_allocate_one_physical_weight(distributed_setup):
@@ -569,6 +622,7 @@ def test_overlaps_communication_and_compute(distributed_setup, use_symm_mem):
     def train_one_iteration() -> None:
         model.zero_grad(set_to_none=True)
         model(x).sum().backward()
+        finalize_root_owned_gradients(model)
 
     train_one_iteration()
     torch.cuda.synchronize(device)
@@ -592,17 +646,17 @@ def test_overlaps_communication_and_compute(distributed_setup, use_symm_mem):
 
     allgather_kernels = collect_linked_kernels(prof, _ALL_GATHER_OP_NAME_SUBSTRING)
     reduce_scatter_kernels = collect_linked_kernels(prof, _REDUCE_SCATTER_OP_NAME_SUBSTRING)
-    # The num_children child layers plus the root are each a sharded module; each does a
-    # forward and a backward all-gather and one reduce-scatter. Zero-CTA moves the
+    # Child units each gather for forward and backward. Root-owned parameters gather
+    # once per iteration and reduce once at the optimizer boundary. Zero-CTA moves the
     # all-gather to copy-engine memcpys, so it should not emit all-gather kernels.
-    num_sharded_modules = num_children + 1
-    expected_allgather_kernel_count = 0 if use_symm_mem else 2 * num_sharded_modules
+    expected_allgather_kernel_count = 0 if use_symm_mem else 2 * num_children + 1
     assert len(allgather_kernels) == expected_allgather_kernel_count, (
         f"Expected {expected_allgather_kernel_count} all-gather kernels, got "
         f"{len(allgather_kernels)}: {[kernel.name for kernel in allgather_kernels]}"
     )
-    assert len(reduce_scatter_kernels) == num_sharded_modules, (
-        f"Expected {num_sharded_modules} reduce-scatter kernels, got "
+    expected_reduce_scatter_kernel_count = num_children + 1
+    assert len(reduce_scatter_kernels) == expected_reduce_scatter_kernel_count, (
+        f"Expected {expected_reduce_scatter_kernel_count} reduce-scatter kernels, got "
         f"{len(reduce_scatter_kernels)}: {[kernel.name for kernel in reduce_scatter_kernels]}"
     )
 

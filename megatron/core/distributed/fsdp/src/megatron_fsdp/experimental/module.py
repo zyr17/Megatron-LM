@@ -37,9 +37,11 @@ class FsdpContext:
     # from ``main_weight``, has placements different from ``Placements.optimizer``.
     is_last_microbatch: bool
     root_module: "FsdpModule"
-    # Static orders used to drive all-gather prefetch. We may want to switch to
-    # capturing runtime order if static module order proves too fragile. Each
-    # FsdpModule tracks its own materialized state via ``FsdpModule._unshard_event``.
+    # Static child-unit orders used to drive all-gather prefetch. Root-owned
+    # parameters use a separate iteration-scoped ZeRO-1 lifecycle and never
+    # enter these orders. We may want to switch to capturing runtime order if
+    # static module order proves too fragile. Each FsdpModule tracks its own
+    # materialized state via ``FsdpModule._unshard_event``.
     forward_order: IndexedOrder["FsdpModule"]
     backward_order: IndexedOrder["FsdpModule"]
 
@@ -65,14 +67,15 @@ class FsdpContext:
     def register_post_backward_final_callback(self) -> None:
         """Register this root context's final callback for the current backward.
 
-        Root ``post_backward()`` means only that root-owned parameters have
-        accumulated gradients; it may run before descendant reductions, or not
-        run at all when the root owns no trainable parameters. Waiting at
-        autograd completion orders consumers after every descendant reduction.
+        Root-owned gradients are deliberately not reduced here: they accumulate
+        in full form until the optimizer boundary. Waiting at autograd completion
+        orders later consumers after every child-unit reduction.
         """
 
         def post_backward_final_callback() -> None:
             self.current_stream().wait_stream(self.reduce_scatter_stream)
+            if self.root_module.uses_root_owned_zero1():
+                torch.cuda.nvtx.range_pop()
 
         torch.autograd.Variable._execution_engine.queue_callback(post_backward_final_callback)
 
@@ -157,7 +160,9 @@ class FsdpModule:
 
         context = FsdpContext(device=first_parameter.device, root_module=self)
         # named_modules() yields FsdpModules in registration order, which is the static
-        # forward execution order used to prefetch the next FsdpModule's all-gather.
+        # forward execution order used to prefetch the next child FsdpModule's all-gather.
+        # The root has its own iteration-scoped ZeRO-1 lifecycle, so it only shares the
+        # context and does not enter either child-unit order.
         for submodule_name, submodule in root_module.named_modules():
             if not isinstance(submodule, FsdpModule):
                 continue
@@ -168,11 +173,13 @@ class FsdpModule:
                 )
             submodule._context = context
             submodule._name = submodule_name
-            context.forward_order.append(submodule)
+            if submodule is not self:
+                context.forward_order.append(submodule)
 
-        # Backward starts from the root pre-backward hook before visiting child
-        # subtrees in reverse module order.
-        _collect_backward_order(root_module, context.backward_order)
+        # The root pre-backward hook primes the first child; child subtrees then
+        # run in reverse module order.
+        for child in reversed(list(root_module.children())):
+            _collect_backward_order(child, context.backward_order)
 
     @property
     def context(self) -> FsdpContext:
@@ -191,6 +198,15 @@ class FsdpModule:
     def is_root(self) -> bool:
         """Return whether this module is the outermost FsdpModule in its context."""
         return self.context.root_module is self
+
+    def uses_root_owned_zero1(self) -> bool:
+        """Return whether this aggregate root uses the iteration-scoped path.
+
+        A standalone FSDP unit is both a root and a compute unit, so it keeps the
+        ordinary per-forward/per-backward lifecycle. Only an aggregate root with
+        child FSDP units represents the non-unit parameters that need ZeRO-1.
+        """
+        return self.is_root() and self.context.forward_order.first_item() is not None
 
     def _register_hooks(self) -> None:
         module = cast(nn.Module, self)
@@ -243,7 +259,11 @@ class FsdpModule:
         # issued afterwards, so it is free to run concurrently with this FsdpModule).
         current_stream.wait_event(self._unshard_event)
 
-        next_module = context.forward_order.next_item(self)
+        next_module = (
+            context.forward_order.first_item()
+            if self.is_root()
+            else context.forward_order.next_item(self)
+        )
         if next_module is not None:
             next_module._unshard_parameter_groups()
 
@@ -265,8 +285,9 @@ class FsdpModule:
             self._unshard_event = allgather_stream.record_event()
 
     def post_forward(self) -> None:
-        """Return parameters to their sharded resting state after forward compute."""
-        self._reshard_parameter_groups()
+        """Release child parameters while retaining root-owned parameters."""
+        if not self.uses_root_owned_zero1():
+            self._reshard_parameter_groups()
         torch.cuda.nvtx.range_pop()
 
     def _reshard_parameter_groups(self) -> None:
@@ -303,39 +324,74 @@ class FsdpModule:
             # fork each preceding module issues before its collective.
             context.reduce_scatter_stream.wait_stream(current_stream)
 
-        self._unshard_parameter_groups()
+        # Root-owned parameters stay materialized from the first forward until
+        # optimizer preparation. Child units retain the original per-layer
+        # unshard/reshard lifecycle.
+        if not self.uses_root_owned_zero1():
+            self._unshard_parameter_groups()
         assert self._unshard_event is not None
         current_stream.wait_event(self._unshard_event)
 
-        next_module = context.backward_order.next_item(self)
+        next_module = (
+            context.backward_order.first_item()
+            if self.is_root()
+            else context.backward_order.next_item(self)
+        )
         if next_module is not None:
             next_module._unshard_parameter_groups()
 
     def post_backward(self) -> None:
         """Reduce gradients and return parameters to their sharded resting state."""
+        if self.uses_root_owned_zero1():
+            # Root-owned full gradients are reduced in one deterministic group at
+            # the optimizer boundary, independently of autograd hook order.
+            return
         self._reduce_gradient_groups()
         self._reshard_parameter_groups()
         torch.cuda.nvtx.range_pop()
 
-    def _reduce_gradient_groups(self) -> None:
+    def _reduce_gradient_groups(
+        self, *, allow_missing_gradients: bool = False, is_last_microbatch: bool | None = None
+    ) -> None:
         """Pack gradients and immediately launch their reduce-scatters."""
         context = self.context
         reduce_scatter_stream = context.reduce_scatter_stream
         current_stream = context.current_stream()
+        if is_last_microbatch is None:
+            is_last_microbatch = context.is_last_microbatch
 
         for group in self._parameter_groups:
             if not group.requires_grad:
                 continue
 
             with torch.cuda.stream(reduce_scatter_stream):
-                partial_grad = group.allocate_partial_grad_buffer()
+                partial_grad = group.allocate_partial_grad_buffer(allow_missing_gradients)
 
             current_stream.wait_stream(reduce_scatter_stream)
-            group.copy_gradients_to_partial_buffer(partial_grad)
+            group.copy_gradients_to_partial_buffer(partial_grad, allow_missing_gradients)
 
             reduce_scatter_stream.wait_stream(current_stream)
             with torch.cuda.stream(reduce_scatter_stream):
-                group.reduce_partial_gradients(partial_grad, self.context.is_last_microbatch)
+                group.reduce_partial_gradients(partial_grad, is_last_microbatch)
+
+    @torch.no_grad()
+    def finalize_root_owned_gradients(self) -> None:
+        """Reduce and release this root's iteration-scoped ZeRO-1 buffers.
+
+        All root groups are reduced in construction order. Missing local grads
+        contribute zero, so different active root branches cannot change the
+        collective sequence across ranks.
+        """
+        if not self.is_root():
+            raise RuntimeError("Only an FSDP root can finalize root-owned gradients.")
+        if not self.uses_root_owned_zero1() or self._unshard_event is None:
+            return
+
+        self._reduce_gradient_groups(allow_missing_gradients=True, is_last_microbatch=True)
+        self._reshard_parameter_groups()
+        # Optimizer kernels run on the current stream and must observe the final
+        # root reduce-scatter result.
+        self.context.current_stream().wait_stream(self.context.reduce_scatter_stream)
 
     @property
     def parameter_groups(self) -> tuple[FsdpParameterGroup, ...]:

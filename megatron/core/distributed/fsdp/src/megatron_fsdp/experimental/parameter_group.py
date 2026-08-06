@@ -275,32 +275,55 @@ class FsdpParameterGroup:
         # so keep the shared storage-release path.
         self._unsharded_model_weight.release_storage()
 
-    def allocate_partial_grad_buffer(self) -> DBuffer:
-        """Allocate the unreduced reduce-scatter input buffer."""
+    def allocate_partial_grad_buffer(self, allow_missing_gradients: bool = False) -> DBuffer:
+        """Allocate the unreduced reduce-scatter input buffer.
+
+        Args:
+            allow_missing_gradients: Whether parameters without a local gradient
+                may contribute zero to the collective. Root-owned parameters use
+                this at the optimizer boundary so every rank reduces the same
+                fixed parameter groups even when their active branches differ.
+        """
         assert self.main_grad is not None
 
         # NCCL symmetric-memory reduce-scatter only selects the symmetric kernel for SUM today.
         # Preserve AVG semantics by reducing SUM and scaling the output below.
         partial_op = dist.ReduceOp.AVG if self._symm_mem_pool is None else dist.ReduceOp.SUM
-        grads: list[torch.Tensor] = []
+        first_grad: torch.Tensor | None = None
         for fsdp_parameter in self.fsdp_parameters:
-            if fsdp_parameter.unsharded.grad is None:
+            grad = fsdp_parameter.unsharded.grad
+            if grad is None and not allow_missing_gradients:
                 raise RuntimeError(f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}.")
-            grads.append(fsdp_parameter.unsharded.grad)
+            if grad is not None and first_grad is None:
+                first_grad = grad
+
+        dtype = first_grad.dtype if first_grad is not None else self.dtype
+        device = first_grad.device if first_grad is not None else self.main_weight.device
         with self._symmetric_memory_context():
             return DBuffer(
                 mesh=self.mesh,
                 placements=[Partial(partial_op)] * self.mesh.ndim,
-                tensor_shapes=tuple(grad.shape for grad in grads),
-                dtype=grads[0].dtype,
-                device=grads[0].device,
+                tensor_shapes=self.main_weight.layout.tensor_shapes,
+                dtype=dtype,
+                device=device,
             )
 
-    def copy_gradients_to_partial_buffer(self, partial_grad: DBuffer) -> None:
+    def copy_gradients_to_partial_buffer(
+        self, partial_grad: DBuffer, allow_missing_gradients: bool = False
+    ) -> None:
         """Pack full local gradients into an existing reduce-scatter input buffer."""
         # A future fused-wgrad path can write directly into these buffer views.
         for index, fsdp_parameter in enumerate(self.fsdp_parameters):
-            partial_grad.get_local_tensor(index).copy_(fsdp_parameter.unsharded.grad)
+            grad = fsdp_parameter.unsharded.grad
+            partial_tensor = partial_grad.get_local_tensor(index)
+            if grad is None:
+                if not allow_missing_gradients:
+                    raise RuntimeError(
+                        f"Missing gradient for FSDP parameter {fsdp_parameter.fqns!r}."
+                    )
+                partial_tensor.zero_()
+                continue
+            partial_tensor.copy_(grad)
             fsdp_parameter.unsharded.grad = None
 
     def _has_sharded_grads(self) -> bool:

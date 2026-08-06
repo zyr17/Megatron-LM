@@ -56,7 +56,9 @@ try:
     from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
         Flat,
         Placements,
+        finalize_root_owned_gradients,
         fully_shard,
+        unshard_root_parameters,
     )
 
     HAVE_MEGATRON_FSDP = True
@@ -681,13 +683,15 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
             raise ValueError("MFSDP v2 does not support megatron_fsdp_max_pool_double_buffer.")
 
     def start_param_sync(self, *unused, **unused_kwargs) -> None:
-        """MFSDP v2 gathers parameters from its forward pre-hook."""
+        """Start the iteration-scoped root-owned parameter all-gather."""
+        unshard_root_parameters(self.module)
 
     def start_grad_sync(self, *unused, **unused_kwargs) -> None:
         """MFSDP v2 reduces gradients during backward."""
 
     def finish_grad_sync(self, *unused, **unused_kwargs) -> None:
-        """MFSDP v2 gradient reduction is complete when backward returns."""
+        """Finish child reductions, then reduce root-owned gradients."""
+        finalize_root_owned_gradients(self.module)
 
     def synchronize_param_gather(self, *unused, **unused_kwargs) -> None:
         """MFSDP v2 parameter gathers complete inside module hooks."""
@@ -699,7 +703,8 @@ class FullyShardedDataParallelV2(_BaseDataParallel):
         )
 
     def stop_communication(self) -> None:
-        """MFSDP v2 communication is complete when backward returns."""
+        """Finish outstanding MFSDP v2 gradient communication."""
+        finalize_root_owned_gradients(self.module)
 
 
 def FullyShardedDataParallel(

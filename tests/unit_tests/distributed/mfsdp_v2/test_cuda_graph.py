@@ -12,6 +12,7 @@ from megatron.core.distributed.fsdp.src.megatron_fsdp.experimental import (
     Flat,
     Placements,
     fully_shard,
+    fully_shard_optimizer,
 )
 
 logger = logging.getLogger(__name__)
@@ -56,6 +57,7 @@ def test_captures_full_iteration(distributed_setup):
     fully_shard(model, mesh=mesh, placements=placements)
 
     optimizer = torch.optim.SGD(model.parameters(), lr=0.25, foreach=False)
+    fully_shard_optimizer(optimizer)
 
     def train_iteration() -> torch.Tensor:
         optimizer.zero_grad(set_to_none=False)

@@ -143,5 +143,5 @@ def test_nested_prefetch_orders_use_dfs(distributed_setup):
         model(torch.ones(2, 4, device=device))
 
     context = model.context
-    assert list(context.forward_order) == [model, model.left, model.left.inner, model.right]
-    assert list(context.backward_order) == [model, model.right, model.left, model.left.inner]
+    assert list(context.forward_order) == [model.left, model.left.inner, model.right]
+    assert list(context.backward_order) == [model.right, model.left, model.left.inner]

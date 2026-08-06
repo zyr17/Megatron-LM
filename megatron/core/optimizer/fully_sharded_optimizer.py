@@ -8,6 +8,7 @@ import torch
 
 from ..config_logger import has_config_logger_enabled, log_config_to_disk
 from ..dist_checkpointing.mapping import ShardedStateDict
+from ..distributed.fsdp.src.megatron_fsdp.experimental import finalize_root_owned_gradients
 from ..transformer.module import MegatronModule
 from .grad_scaler import MegatronGradScaler
 from .optimizer import MixedPrecisionOptimizer
@@ -117,7 +118,9 @@ class FullyShardedOptimizer(MixedPrecisionOptimizer):
             model_chunk.zero_grad(set_to_none=set_to_none)
 
     def _copy_model_grads_to_main_grads(self) -> None:
-        """No-op: MFSDP v2 reduces directly into optimizer-visible sharded grads."""
+        """Finalize root-owned gradients into optimizer-visible shards."""
+        for model_chunk in self.model_chunks:
+            finalize_root_owned_gradients(model_chunk)
 
     def _copy_main_params_to_model_params(self) -> None:
         """No-op: MFSDP v2 currently syncs compute weights in its forward pre-hook."""

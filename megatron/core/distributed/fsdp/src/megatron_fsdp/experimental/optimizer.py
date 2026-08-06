@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 import torch
 from torch import nn
 
+from .module import FsdpContext
 from .parameter_group import FsdpParameterGroup, get_containing_parameter_group
 
 
@@ -83,6 +84,21 @@ def fully_shard_optimizer(
             raise NotImplementedError(
                 "fully_shard_optimizer does not support optimizer.step closures."
             )
+
+        contexts: list[FsdpContext] = []
+        seen_contexts: set[FsdpContext] = set()
+        for group in hooked_optimizer.param_groups:
+            for parameter in group["params"]:
+                parameter_group = get_containing_parameter_group(parameter)
+                if parameter_group is None:
+                    continue
+                context = getattr(parameter_group.owning_module, "_context", None)
+                if context is not None and context not in seen_contexts:
+                    seen_contexts.add(context)
+                    contexts.append(context)
+        for context in contexts:
+            context.root_module.finalize_root_owned_gradients()
+
         assert not casted_grads
         for group in hooked_optimizer.param_groups:
             for parameter in group["params"]:

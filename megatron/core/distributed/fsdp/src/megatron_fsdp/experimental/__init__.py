@@ -15,7 +15,12 @@
 """Experimental Megatron-FSDP implementation."""
 
 from .dbuffer import DBuffer
-from .fully_shard import fully_shard, microbatch
+from .fully_shard import (
+    finalize_root_owned_gradients,
+    fully_shard,
+    microbatch,
+    unshard_root_parameters,
+)
 from .optimizer import fully_shard_optimizer
 from .placement import Flat, Partial, Placement, Placements, Replicate
 
@@ -26,7 +31,9 @@ __all__ = [
     "Placement",
     "Placements",
     "Replicate",
+    "finalize_root_owned_gradients",
     "fully_shard",
     "fully_shard_optimizer",
     "microbatch",
+    "unshard_root_parameters",
 ]

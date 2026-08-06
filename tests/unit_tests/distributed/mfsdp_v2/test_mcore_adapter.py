@@ -190,6 +190,7 @@ class TestMcoreAdapter:
                 loss = output.float().square().mean()
                 (loss / len(microbatches)).backward()
                 microbatch_losses.append(loss.detach())
+            model.finish_grad_sync()
             success, _, _ = optimizer.step()
             assert success
             losses.append(torch.stack(microbatch_losses).mean())

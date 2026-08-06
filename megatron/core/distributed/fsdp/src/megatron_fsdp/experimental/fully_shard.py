@@ -18,6 +18,7 @@ import dataclasses
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+import torch
 from torch import nn
 from torch.distributed import DeviceMesh
 
@@ -114,6 +115,23 @@ def microbatch(module: nn.Module, is_last: bool) -> Iterator[None]:
             context.is_last_microbatch = is_last_microbatch
 
 
+@torch.no_grad()
+def unshard_root_parameters(module: nn.Module) -> None:
+    """Start the iteration-scoped all-gather for every FSDP root in ``module``."""
+    for context in _get_unique_fsdp_contexts(module):
+        if not context.root_module.uses_root_owned_zero1():
+            continue
+        context.allgather_stream.wait_stream(context.current_stream())
+        context.root_module._unshard_parameter_groups()
+
+
+@torch.no_grad()
+def finalize_root_owned_gradients(module: nn.Module) -> None:
+    """Reduce and release iteration-scoped root-owned parameters in ``module``."""
+    for context in _get_unique_fsdp_contexts(module):
+        context.root_module.finalize_root_owned_gradients()
+
+
 def _attach_mixin(module: nn.Module) -> None:
     if isinstance(module, FsdpModule):
         return
@@ -130,3 +148,9 @@ def _collect_fsdp_contexts(module: nn.Module, contexts: list[FsdpContext]) -> No
 
     for child in module.children():
         _collect_fsdp_contexts(child, contexts)
+
+
+def _get_unique_fsdp_contexts(module: nn.Module) -> list[FsdpContext]:
+    contexts: list[FsdpContext] = []
+    _collect_fsdp_contexts(module, contexts)
+    return list(dict.fromkeys(contexts))
